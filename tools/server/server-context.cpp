@@ -798,6 +798,8 @@ private:
         model_tgt = llama_init->model();
         ctx_tgt   = llama_init->context();
 
+        llama_set_diag_name(ctx_tgt, "ctx_tgt");
+
         if (model_tgt == nullptr) {
             SRV_ERR("failed to load model, '%s'\n", params_base.model.path.c_str());
             return false;
@@ -852,6 +854,8 @@ private:
             cparams.n_rs_seq = 0;
             ctx_dft.reset(llama_init_from_model(model_dft.get(), cparams));
 
+            llama_set_diag_name(ctx_dft.get(), "ctx_dft");
+
             ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft.get());
 
             params_base.speculative.draft.ctx_tgt = ctx_tgt;
@@ -870,6 +874,8 @@ private:
                 SRV_ERR("%s", "failed to create MTP context\n");
                 return false;
             }
+
+            llama_set_diag_name(ctx_dft.get(), "ctx_dft");
 
             ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft.get());
 
@@ -2379,7 +2385,10 @@ private:
 
         // generate the actual drafts (if any)
         {
+            const int64_t t_draft_start = ggml_time_us();
             common_speculative_draft(spec.get());
+            const int64_t t_draft_total = ggml_time_us() - t_draft_start;
+            SRV_INF("[MTP-DIAG] common_speculative_draft: %.3f ms\n", (float) t_draft_total / 1000.0);
         }
 
         // make checkpoints if needed
@@ -2411,12 +2420,14 @@ private:
                    (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_dft.get()));
 
                 if (use_ckpt_tgt) {
-                    //const int64_t t_start = ggml_time_us();
+                    const int64_t t_ckpt_tgt_start = ggml_time_us();
 
                     ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
 
-                    //const int64_t t_total = ggml_time_us() - t_start;
-                    //printf("checkpoint total: %f ms\n", t_total / 1000.0);
+                    const int64_t t_ckpt_tgt_total = ggml_time_us() - t_ckpt_tgt_start;
+                    SLT_INF(slot, "[MTP-DIAG] ckpt.update_tgt: %.3f ms (size = %.3f MiB)\n",
+                            (float) t_ckpt_tgt_total / 1000.0,
+                            (float) ckpt.size() / 1024 / 1024);
 
                     SLT_DBG(slot, "created speculative checkpoint (pos_min = %d, pos_max = %d, n_tokens = %d, size = %.3f MiB, draft = %.3f MiB)\n",
                             ckpt.pos_min, ckpt.pos_max, slot.prompt.n_tokens(),
@@ -2425,7 +2436,14 @@ private:
                 }
 
                 if (use_ckpt_dft) {
+                    const int64_t t_ckpt_dft_start = ggml_time_us();
+
                     ckpt.update_dft(ctx_dft.get(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
+
+                    const int64_t t_ckpt_dft_total = ggml_time_us() - t_ckpt_dft_start;
+                    SLT_INF(slot, "[MTP-DIAG] ckpt.update_dft: %.3f ms (size = %.3f MiB)\n",
+                            (float) t_ckpt_dft_total / 1000.0,
+                            (float) ckpt.data_dft.size() / 1024 / 1024);
                 }
             }
         }
@@ -3001,7 +3019,10 @@ private:
                 batch.logits   + i,
             };
 
+            const int64_t t_decode_start = ggml_time_us();
             const int ret = llama_decode(ctx_tgt, batch_view);
+            const int64_t t_decode_total = ggml_time_us() - t_decode_start;
+            SRV_INF("[MTP-DIAG] llama_decode(ctx_tgt): %.3f ms (n_tokens=%d)\n", (float) t_decode_total / 1000.0, batch_view.n_tokens);
 
             metrics.on_decoded(slots);
 
@@ -3099,12 +3120,22 @@ private:
             //        }
             //    }
             //}
+            // MTP-DIAG: explicit sync before MTP process (GAP B diagnosis)
+            const int64_t t_sync_before_start = ggml_time_us();
+            llama_synchronize(ctx_tgt);
+            const int64_t t_sync_before_total = ggml_time_us() - t_sync_before_start;
+            SRV_INF("[MTP-DIAG] explicit llama_synchronize(ctx_tgt) before MTP process: %.3f ms\n",
+                    (float)t_sync_before_total/1000.0);
+
+            const int64_t t_mtp_process_start = ggml_time_us();
             if (!common_speculative_process(spec.get(), batch_view)) {
                 SRV_ERR("%s", "failed to process speculative batch\n");
 
                 // TODO: handle error
                 break;
             }
+            const int64_t t_mtp_process_total = ggml_time_us() - t_mtp_process_start;
+            SRV_INF("[MTP-DIAG] common_speculative_process: %.3f ms\n", (float) t_mtp_process_total / 1000.0);
 
             // move the head of the batch forward with the number of tokens we just processed
             i_next = i + n_tokens;
@@ -3239,7 +3270,13 @@ private:
                     common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
 
                     GGML_ASSERT(slot.spec_i_batch.size() == n_draft + 1);
+
+                    const int64_t t_sample_start = ggml_time_us();
                     auto accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft);
+                    const int64_t t_sample_total = ggml_time_us() - t_sample_start;
+                    SLT_INF(slot, "[MTP-DIAG] common_sampler_sample_and_accept_n: %.3f ms (n_draft=%zu)\n",
+                            (float) t_sample_total / 1000.0, n_draft);
+
                     slot.spec_i_batch.clear();
 
                     GGML_ASSERT(accepted.size() >= 1);
@@ -3265,13 +3302,23 @@ private:
                             SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
 
                             {
+                                const int64_t t_load_tgt_start = ggml_time_us();
                                 ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
+                                const int64_t t_load_tgt_total = ggml_time_us() - t_load_tgt_start;
+                                SLT_INF(slot, "[MTP-DIAG] ckpt.load_tgt: %.3f ms (size = %.3f MiB)\n",
+                                        (float) t_load_tgt_total / 1000.0,
+                                        (float) ckpt.size() / 1024 / 1024);
 
                                 common_context_seq_rm(slot.ctx_tgt, slot.id, ckpt.pos_max + 1, -1);
                             }
 
                             if (slot.ctx_dft) {
+                                const int64_t t_load_dft_start = ggml_time_us();
                                 ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
+                                const int64_t t_load_dft_total = ggml_time_us() - t_load_dft_start;
+                                SLT_INF(slot, "[MTP-DIAG] ckpt.load_dft: %.3f ms (size = %.3f MiB)\n",
+                                        (float) t_load_dft_total / 1000.0,
+                                        (float) ckpt.data_dft.size() / 1024 / 1024);
 
                                 common_context_seq_rm(slot.ctx_dft, slot.id, ckpt.pos_max + 1, -1);
                             }

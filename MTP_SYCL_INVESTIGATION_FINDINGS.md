@@ -1,0 +1,850 @@
+# MTP SYCL Investigation — Session Findings (2026-05-24)
+
+## Problem Summary
+- Without MTP: 20.5 t/s baseline
+- With MTP (--spec-type draft-mtp --spec-draft-n-max 4): 0.75 t/s (27x slowdown)
+- Draft acceptance rate: 95% (excellent)
+- **Missing: ~1-4 seconds of unmeasured time per cycle**
+
+## Timestamp Format
+`minutes.seconds.milliseconds.microseconds` from ggml-log.cpp
+
+---
+
+## CRITICAL FINDING: SYCL Graphs Are DISABLED
+
+```
+[MTP-DIAG] SYCL graph_compute: use_sycl_graph=0, g_ggml_sycl_disable_graph=1
+```
+
+`g_ggml_sycl_disable_graph=1` — SYCL graphs are explicitly disabled (likely by build config or env var).
+This means **every decode does full kernel submission overhead** — no graph replay optimization.
+
+This is likely the ROOT CAUSE of most of the slowdown. Every `llama_decode` call:
+- Submits all kernels individually to the SYCL queue
+- oneDNN may do per-call memory management / reordering
+- No command graph recording/replay
+
+**Fix**: Investigate why `g_ggml_sycl_disable_graph=1`. Check:
+- Build flags (GGML_SYCL_GRAPH define)
+- Environment variable `SYCL_DISABLE_GRAPH` or similar
+- The `check_graph_compatibility()` function — does MUL_MAT disable it for this compiler?
+
+---
+
+## Test 3 (WITH MTP) — Cycle Timing Breakdown
+
+### Cycle 1 (first MTP cycle, n_tokens=14 prompt)
+| Time | Event | Duration | Notes |
+|------|-------|----------|-------|
+| 0.10.876.756 | common_speculative_draft | 0.001 ms | fast |
+| 0.10.887.343 | [ctx_tgt] graph REBUILD n_tokens=14, n_outputs=0 | — | first decode of this shape |
+| 0.17.496.420 | [ctx_tgt] graph compute | **6607 ms** | oneDNN compilation for 14-token batch |
+| 0.17.794.003 | llama_decode(ctx_tgt) returns | **6917 ms total** | |
+| 0.17.796.011 | MTP: get_embeddings_pre_norm | 1.154 ms | fast |
+| 0.17.855.318 | MTP: llama_decode(ctx_dft) | 59 ms | first ctx_dft decode of this shape |
+| 0.20.947.876 | common_speculative_process returns | **3154 ms total** | **~3094 ms gap after ctx_dft decode!** |
+
+### Cycle 2 (n_tokens=4)
+| Time | Event | Duration | Notes |
+|------|-------|----------|-------|
+| 0.20.949.203 | common_speculative_draft | 0.066 ms | |
+| 0.20.960.599 | [ctx_tgt] graph REBUILD n_tokens=4, n_outputs=1 | — | new shape = oneDNN compile |
+| 0.21.048.272 | [ctx_tgt] graph compute | 66 ms | |
+| 0.22.113.700 | llama_decode(ctx_tgt) returns | **1158 ms total** | **~1092 ms gap after graph_compute!** |
+| 0.22.114.307 | MTP: get_embeddings_pre_norm | 0.142 ms | fast |
+| 0.22.267.162 | MTP: llama_decode(ctx_dft) | 153 ms | new shape compile |
+| 0.25.272.210 | common_speculative_process returns | **3158 ms total** | **~2989 ms gap after ctx_dft decode!** |
+
+### Cycle 3 (n_tokens=5, steady state)
+| Time | Event | Duration | Notes |
+|------|-------|----------|-------|
+| 0.25.330.802 | [ctx_tgt] graph REBUILD n_tokens=5, n_outputs=5 | — | new shape |
+| 0.25.346.863 | [ctx_tgt] graph compute | **15 ms** | fast after first time |
+| 0.26.378.455 | llama_decode(ctx_tgt) returns | **1059 ms total** | **~1013 ms gap after graph_compute!** |
+| 0.26.378.564 | MTP: get_embeddings_pre_norm | 0.102 ms | fast |
+| 0.26.493.550 | [ctx_dft] graph compute | 115 ms | |
+| 0.26.493.556 | MTP: llama_decode(ctx_dft) returns | 115 ms total | no gap! |
+| 0.29.479.829 | common_speculative_process returns | **3101 ms total** | **~2986 ms gap after ctx_dft decode!** |
+
+### Cycle 4 (n_tokens=5, graph REUSED)
+| Time | Event | Duration | Notes |
+|------|-------|----------|-------|
+| 0.30.553.210 | MTP: get_embeddings_pre_norm | 0.015 ms | |
+| 0.30.671.610 | MTP: llama_decode(ctx_dft) | 118 ms | graph reused |
+| 0.33.652.667 | common_speculative_process returns | **3099 ms total** | **~2981 ms gap!** |
+
+### Cycle 5 (n_tokens=5, graph REUSED)
+| Time | Event | Duration | Notes |
+|------|-------|----------|-------|
+| 0.34.723.782 | MTP: get_embeddings_pre_norm | 0.013 ms | |
+| 0.34.840.108 | MTP: llama_decode(ctx_dft) | 116 ms | graph reused |
+| 0.37.828.905 | common_speculative_process returns | **3105 ms total** | **~2989 ms gap!** |
+
+## Test 4 (WITHOUT MTP) — Comparison
+
+| Cycle | llama_decode(ctx_tgt) | graph_compute | Gap |
+|-------|----------------------|---------------|-----|
+| 1 (n=14) | 366 ms | 365 ms | ~1 ms |
+| 2 (n=4) | 572 ms | 285 ms | ~287 ms |
+| 3 (n=1) | 402 ms | 14 ms | ~388 ms |
+| 4 (n=1) | 47 ms | 6 ms | ~41 ms |
+| 5 (n=1) | 48 ms | 5 ms | ~43 ms |
+
+Without MTP, gaps are small (0-400ms, mostly oneDNN compilation on first use). After warmup: ~42ms per decode.
+
+---
+
+## Two Distinct Gaps Identified
+
+### GAP A: ~1 second inside `llama_decode(ctx_tgt)` after graph_compute
+- Graph compute finishes in 15ms but decode() doesn't return for ~1059ms
+- The ~1044ms gap is AFTER `process_ubatch()` returns, inside decode()'s post-processing
+- decode() submits async D2H transfers for logits (n_outputs × n_vocab × 4 bytes) and pre-norm embeddings
+- **HYPOTHESIS**: `ggml_backend_tensor_get_async()` may actually BLOCK for SYCL backend when graphs are disabled, or there's a hidden sync in the output buffer handling
+
+### GAP B: ~3 seconds inside `common_speculative_process()` after `llama_decode(ctx_dft)`
+- ctx_dft decode finishes in 115ms but process() doesn't return for ~3100ms
+- The ~2985ms gap is AFTER `llama_decode(ctx_dft)` returns, inside the verification loop:
+  ```cpp
+  for (int32_t i = 0; i < n_rows; ++i++) {
+      const float * h = llama_get_embeddings_pre_norm_ith(ctx_tgt, ...);  // ← reads ctx_tgt host buffer!
+      std::memcpy(verify_h[seq_id].data() + ..., h, row_bytes);
+  }
+  ```
+- **HYPOTHESIS**: Reading `ctx_tgt`'s pre-norm embedding host buffer triggers an implicit SYCL fence that waits for ALL pending D2H transfers on the shared device queue, including:
+  - ctx_tgt's logits D2H (5 outputs × 248320 vocab × 4 bytes = ~4.97 MB) — submitted async by llama_decode(ctx_tgt) but may not have completed
+  - ctx_tgt's pre-norm embeddings D2H (5 × 5120 × 4 = 100 KB)
+  - Any other pending operations from both contexts sharing the same SYCL queue
+
+### Why exactly ~3 seconds?
+- Consistent across cycles: 3094, 2989, 2986, 2981, 2989 ms
+- This suspiciously consistent timing suggests a **timeout** or **periodic flush**, not just data transfer time
+- 4.97 MB of logits at PCIe Gen4 x16 (~16 GB/s) should take ~0.3ms, not 3 seconds
+- Could be: SYCL queue serialization between two contexts, implicit fence + large pending work, or a oneDNN periodic flush
+
+---
+
+## What Is NOT the Problem (Ruled Out)
+
+| Suspect | Evidence |
+|---------|----------|
+| Full-vocab set_logits() | 0.1-0.3ms per position — fast |
+| Checkpoint save/load | `do_checkpoint = no` — not used in this test config |
+| Graph rebuild overhead | After first cycle, graphs REUSE (0.002-0.005ms set_inputs) |
+| Embedding read (get_embeddings_pre_norm) | 0.01-1.1ms — fast |
+| ctx_dft GPU compute | 115-153ms — reasonable for 5-token batch on 27B model |
+
+---
+
+## Files Modified in Session 2
+
+| File | Changes |
+|------|---------|
+| `include/llama.h` | Added `llama_set_diag_name()` C API |
+| `src/llama-context.h` | Added `diag_name` field + setter |
+| `src/llama-context.cpp` | diag_name in [MTP-DIAG] logs; timing in state_seq_get/set_data_ext |
+| `tools/server/server-context.cpp` | Timing around draft, checkpoints, decode, process, sampling |
+| `common/sampling.cpp` | Timing in common_sampler_sample (sync + set_logits); path ID in set_logits |
+| `common/speculative.cpp` | Timing for embedding read + ctx_dft decode in MTP process() |
+| `ggml/src/ggml-sycl/ggml-sycl.cpp` | SYCL graph enable/disable diagnostic log |
+
+---
+
+## Priority Actions for Next Session
+
+### 1. FIX SYCL GRAPHS (highest impact)
+Investigate why `g_ggml_sycl_disable_graph=1`:
+```bash
+# Check if it's a build flag issue
+grep -r "GGML_SYCL_GRAPH\|ggml_sycl_disable_graph" ggml/src/ggml-sycl/
+# Check env vars
+env | grep -i sycl
+# Check the variable initialization in ggml-sycl.cpp
+grep -n "g_ggml_sycl_disable_graph" ggml/src/ggml-sycl/ggml-sycl.cpp
+```
+If it's disabled by `check_graph_compatibility()` due to MUL_MAT without async mem alloc:
+- Check if `g_ggml_sycl_use_async_mem_op` is true
+- If compiler doesn't support async memory allocation, consider workarounds
+
+### 2. INVESTIGATE GAP A (~1s inside llama_decode after graph_compute)
+Add timing inside `llama_context::decode()` after `process_ubatch()`:
+- Time the `ggml_backend_tensor_get_async()` calls for logits D2H
+- Time the output reordering loop
+- Check if `ggml_backend_tensor_get_async` actually blocks for SYCL
+
+Key code: src/llama-context.cpp lines 1853-1933 (async D2H submission)
+
+### 3. INVESTIGATE GAP B (~3s inside MTP process after ctx_dft decode)
+Add timing inside the verification loop in speculative.cpp:
+```cpp
+// Before the verification loop:
+LOG_DBG("[MTP-DIAG] MTP process: entering verification loop\n");
+for (llama_seq_id seq_id = 0; seq_id < n_seq; ++seq_id) {
+    for (int32_t i = 0; i < n_rows; ++i++) {
+        const int64_t t_embd_start = ggml_time_us();
+        const float * h = llama_get_embeddings_pre_norm_ith(ctx_tgt, ...);
+        const int64_t t_embd_total = ggml_time_us() - t_embd_start;
+        LOG_DBG("[MTP-DIAG] MTP verify: get_embd_ith[%d][%d] = %.3f ms\n", seq_id, i, t_embd_total/1000.0);
+        // ...
+    }
+}
+```
+This will tell us if the first `llama_get_embeddings_pre_norm_ith(ctx_tgt)` call triggers a ~3s implicit fence.
+
+### 4. CHECK IF ctx_tgt AND ctx_dft SHARE THE SAME SYCL QUEUE
+If they share a queue, operations from both contexts serialize. The ctx_tgt logits D2H (5MB) might still be pending when ctx_dft's verification loop tries to read ctx_tgt's embedding buffer, triggering a fence that waits for the entire 5MB transfer plus all preceding work.
+
+Check in ggml-sycl backend: how are backends/schedulers created for each context? Do they share the same SYCL queue?
+
+### 5. CONSIDER: Add explicit `llama_synchronize(ctx_tgt)` BEFORE MTP process()
+If the issue is async D2H from ctx_tgt not being complete, an explicit sync before `common_speculative_process()` might move the wait to a better location (or expose that it's NOT the D2H that's slow).
+
+Add in server-context.cpp, right before `common_speculative_process()`:
+```cpp
+const int64_t t_sync_start = ggml_time_us();
+llama_synchronize(ctx_tgt);
+const int64_t t_sync_total = ggml_time_us() - t_sync_start;
+SRV_INF("[MTP-DIAG] explicit llama_synchronize(ctx_tgt) before MTP process: %.3f ms\n", ...);
+```
+
+If this sync takes ~1s and the subsequent gap B shrinks to ~2s, it confirms the async D2H theory.
+If this sync takes ~0ms and gap B stays at ~3s, the issue is elsewhere.
+
+---
+
+## Continuation Prompt for Fresh Session
+
+```
+Continue MTP SYCL investigation. Read /home/user/github/llama.cpp/MTP_SYCL_INVESTIGATION_FINDINGS.md for full context.
+
+CRITICAL: SYCL graphs are DISABLED (g_ggml_sycl_disable_graph=1). This is the #1 issue.
+
+Two gaps identified from MTP-Test-3.md:
+- GAP A: ~1 second inside llama_decode(ctx_tgt) AFTER graph_compute returns (graph_compute=15ms, decode returns after 1059ms)
+- GAP B: ~3 seconds inside common_speculative_process() AFTER llama_decode(ctx_dft) returns (decode=115ms, process returns after 3100ms)
+
+Priority actions (in order):
+
+1. FIX SYCL GRAPHS: Investigate why g_ggml_sycl_disable_graph=1
+   - grep for g_ggml_sycl_disable_graph in ggml-sycl.cpp to find initialization
+   - Check if check_graph_compatibility() disables it due to MUL_MAT without async mem alloc
+   - Check if g_ggml_sycl_use_async_mem_op is available with this compiler
+   - Try setting env var or build flag to enable graphs
+
+2. DIAGNOSE GAP A (~1s in decode after graph_compute):
+   - Add timing inside llama_context::decode() around ggml_backend_tensor_get_async() calls
+   - Specifically time the logits D2H: 5 outputs × 248320 vocab × 4 bytes = ~5MB
+   - Check if ggml_backend_tensor_get_async actually blocks for SYCL backend
+
+3. DIAGNOSE GAP B (~3s in MTP process after ctx_dft decode):
+   - Add per-iteration timing inside the verification loop in speculative.cpp
+     (the llama_get_embeddings_pre_norm_ith(ctx_tgt, ...) calls)
+   - This will reveal if the first embedding read triggers a ~3s implicit SYCL fence
+
+4. QUICK TEST: Add explicit llama_synchronize(ctx_tgt) right before common_speculative_process()
+   in server-context.cpp. If this takes ~1s and gap B shrinks, it confirms async D2H theory.
+
+5. CHECK shared SYCL queue: Do ctx_tgt and ctx_dft share the same SYCL queue?
+   If so, all operations serialize across both contexts.
+
+Build target: llama-cli (not llama-server)
+Build command: source /opt/intel/oneapi/setvars.sh && cmake --build build --target llama-cli -j$(nproc)
+```
+
+---
+
+# Session 3 Findings (2026-05-24) — Root Cause Identified + Diagnostics Applied
+
+## ROOT CAUSE: SYCL Graphs Disabled by Default
+
+**File**: `ggml/src/ggml-sycl/ggml-sycl.cpp` line 235
+```cpp
+g_ggml_sycl_disable_graph = get_sycl_env("GGML_SYCL_DISABLE_GRAPH", 1);  // ← default is 1!
+```
+
+The environment variable `GGML_SYCL_DISABLE_GRAPH` defaults to **1 (disabled)**. This means:
+- Every `llama_decode` does full kernel submission overhead — no graph recording/replay
+- oneDNN may do per-call memory management / reordering
+- No command graph optimization at all
+
+### Hardware/Compiler Support Confirmed
+
+All prerequisites for SYCL graphs are met:
+
+| Requirement | Status | Source |
+|---|---|---|
+| `GGML_SYCL_GRAPH` CMake flag | ON (CMakeCache.txt:623) | Build config |
+| `SYCL_EXT_ONEAPI_ASYNC_MEMORY_ALLOC` macro | 1 | `/opt/intel/oneapi/compiler/2026.0/include/sycl/feature_test.hpp:44` |
+| GPU supports `ext_oneapi_async_memory_alloc` | YES | Intel Arc 0xe223 runtime check |
+| GPU supports `ext_oneapi_limited_graph` | YES | Intel Arc 0xe223 runtime check |
+| Compiler version | oneAPI DPC++ 2026.0.0 | `icpx --version` |
+
+**The ONLY blocker is the env var defaulting to 1.**
+
+### Fix Applied
+
+Changed default from `1` → `0`:
+```cpp
+g_ggml_sycl_disable_graph = get_sycl_env("GGML_SYCL_DISABLE_GRAPH", 0);  // ← fixed
+```
+
+**Alternative**: Set env var at runtime without code change:
+```bash
+export GGML_SYCL_DISABLE_GRAPH=0
+```
+
+### Why This Matters for MTP
+
+With graphs enabled, `llama_decode` for a repeated shape (e.g., n_tokens=5):
+1. First call: records command graph (slower — oneDNN compilation)
+2. Subsequent calls: **replays recorded graph** (much faster — no kernel submission overhead)
+
+Without graphs, every call re-submits all kernels individually. With MTP doing 2 decodes per cycle (ctx_tgt + ctx_dft), this doubles the submission overhead.
+
+### Circular Dependency Resolved
+
+Line 319: `g_ggml_sycl_use_async_mem_op = requested || !disable_graph`
+
+With `disable_graph=1` (old default): async mem ops only activate if explicitly requested via env var.
+With `disable_graph=0` (new default): async mem ops activate automatically, which is required for `check_graph_compatibility()` to pass MUL_MAT nodes.
+
+---
+
+## SHARED SYCL QUEUE — Second Root Cause
+
+**File**: `ggml/src/ggml-sycl/common.hpp` lines 338-343
+```cpp
+queue_ptr stream(int device, int stream) {
+    if (qptrs[device][stream] == nullptr) {
+        qptrs[device][stream] = &(dpct::get_device(device).default_queue());  // ← SINGLETON!
+    }
+    return qptrs[device][stream];
+}
+```
+
+`dpct::get_device(device).default_queue()` returns the **same queue object** for all backends on that device. This means:
+
+- `ctx_tgt` and `ctx_dft` create separate `ggml_backend_sycl_context` structs, but both call `stream(0, 0)` which returns the same `default_queue()` pointer
+- All operations from both contexts serialize on this single queue
+- ctx_tgt's async D2H transfers (logits: ~5MB, pre-norm embeddings: ~100KB) are pending on the shared queue when ctx_dft's verification loop tries to read ctx_tgt's host buffers
+
+### How This Causes GAP B (~3 seconds)
+
+Sequence of events in MTP process():
+1. `llama_decode(ctx_tgt)` submits async D2H for logits (5 outputs × 248320 vocab × 4 bytes = ~4.97 MB) to shared queue
+2. `llama_decode(ctx_tgt)` returns immediately (D2H is async)
+3. `llama_decode(ctx_dft)` submits its compute + D2H to same shared queue (behind ctx_tgt's work)
+4. `llama_decode(ctx_dft)` returns
+5. Verification loop calls `llama_get_embeddings_pre_norm_ith(ctx_tgt, row_0)` — **reads ctx_tgt's host buffer**
+6. SYCL runtime detects host access to a buffer that's the destination of a pending D2H memcpy
+7. **Implicit fence**: waits for ALL pending work on the shared queue, including:
+   - ctx_tgt's 5MB logits D2H
+   - ctx_tgt's pre-norm embeddings D2H
+   - ctx_dft's entire decode compute + D2H
+8. Host finally reads the data — but ~3 seconds have elapsed
+
+### Why Exactly ~3 Seconds?
+
+The suspiciously consistent timing (3094, 2989, 2986, 2981, 2989 ms) suggests:
+- Not raw PCIe transfer time (5MB at Gen4 x16 = ~0.3ms)
+- Likely a **SYCL queue flush interval** or **oneDNN reorder staging timeout**
+- Could be the Level Zero runtime's periodic synchronization point
+- Or oneDNN's internal memory pool flush when graphs are disabled
+
+---
+
+## ggml_backend_tensor_get_async — Truly Async for SYCL
+
+**File**: `ggml/src/ggml-sycl/ggml-sycl.cpp` lines 4683-4697
+```cpp
+static void ggml_backend_sycl_get_tensor_async(...) {
+    const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
+    SYCL_CHECK(CHECK_TRY_ERROR((stream)->memcpy(data, tensor->data + offset, size)));
+}
+```
+
+This uses `queue::memcpy()` which submits an async D2H transfer and returns immediately. It does NOT block.
+
+**However**, the generic wrapper in `ggml/src/ggml-backend.cpp` lines 275-278 has a fallback:
+```cpp
+if (backend->iface.get_tensor_async == NULL) {
+    ggml_backend_synchronize(backend);  // ← BLOCKS!
+    ggml_backend_tensor_get(tensor, data, offset, size);
+}
+```
+
+SYCL backend DOES implement `get_tensor_async` (line 4914), so the fallback is not triggered. The D2H is truly async — the blocking happens later when host code reads the buffer.
+
+---
+
+## Diagnostic Instrumentation Applied
+
+### Changes Summary
+
+| File | Line(s) | Change | Purpose |
+|------|---------|--------|---------|
+| `ggml/src/ggml-sycl/ggml-sycl.cpp` | 235 | Default `GGML_SYCL_DISABLE_GRAPH` from `1` → `0` | **ENABLE SYCL GRAPHS** |
+| `ggml/src/ggml-sycl/ggml-sycl.cpp` | ~5567 | Log backend creation count | Track if ctx_tgt/ctx_dft share backends |
+| `ggml/src/ggml-sycl/common.hpp` | ~338 | Log queue pointer address on first use | Confirm shared default queue |
+| `src/llama-context.cpp` | 1843-1932 | Time logits D2H + pre_norm D2H separately | **DIAGNOSE GAP A** |
+| `common/speculative.cpp` | ~636 | Per-row timing on embd reads in verify loop | **DIAGNOSE GAP B** — find which row triggers fence |
+| `tools/server/server-context.cpp` | ~3124 | Explicit `llama_synchronize(ctx_tgt)` before MTP process | **QUICK TEST** — confirm async D2H theory |
+
+### Expected Diagnostic Output
+
+**Graph enablement** (at startup):
+```
+Build with Macros:
+  GGML_SYCL_GRAPH: yes
+Running with Environment Variables:
+  GGML_SYCL_DISABLE_GRAPH: 0
+[MTP-DIAG] SYCL graph_compute: use_sycl_graph=1, g_ggml_sycl_disable_graph=0
+```
+
+**Backend/queue tracking** (at context creation):
+```
+[MTP-DIAG] ggml_backend_sycl_init(device=0) - backend #1 created   ← ctx_tgt
+[MTP-DIAG] ggml_backend_sycl_init(device=0) - backend #2 created   ← ctx_dft
+[MTP-DIAG] SYCL default_queue(device=0,stream=0) addr=0xXXXXXXXX    ← same addr = shared!
+```
+
+**GAP A diagnosis** (each decode cycle):
+```
+[MTP-DIAG] decode D2H: total=XXX ms, logits=XXX ms (5 outputs x 248320 vocab), pre_norm=XXX ms
+```
+
+**GAP B diagnosis** (MTP verification loop):
+```
+[MTP-DIAG] verify embd read seq=0 row=0/4: XXXX ms   ← if ~3000ms, confirms implicit fence on first row
+[MTP-DIAG] verify embd read seq=0 row=1/4: 0.XXX ms  ← subsequent rows should be fast
+```
+
+**Synchronize test** (before MTP process):
+```
+[MTP-DIAG] explicit llama_synchronize(ctx_tgt) before MTP process: XXXX ms
+```
+- If ~1000ms and gap B shrinks → confirms pending async D2H is the blocker
+- If ~0ms and gap B stays at ~3s → issue is elsewhere (e.g., oneDNN flush)
+
+---
+
+## Theory Summary (Confidence: High)
+
+### Problem Chain
+
+```
+GGML_SYCL_DISABLE_GRAPH defaults to 1
+    ↓
+SYCL graphs disabled → every decode = full kernel submission
+    ↓
+No graph replay → oneDNN per-call overhead + no async mem op optimization
+    ↓
+MTP does 2 decodes/cycle (ctx_tgt + ctx_dft) → doubled submission overhead
+    ↓
+Both contexts share default_queue() singleton
+    ↓
+ctx_tgt's async D2H (5MB logits) pending on shared queue
+    ↓
+Verification loop reads ctx_tgt host buffer → implicit SYCL fence
+    ↓
+Fence waits for ALL pending work: ctx_tgt D2H + ctx_dft compute + ctx_dft D2H
+    ↓
+~3 second gap (likely runtime flush/timeout, not raw transfer time)
+```
+
+### Expected Impact of Graph Fix Alone
+
+With graphs enabled:
+- Repeated shapes replay recorded command graphs → no per-call kernel submission
+- oneDNN compilation happens once, not every decode
+- Should eliminate most of GAP A (the ~1s post-graph_compute gap)
+- May reduce GAP B if graph replay changes queue ordering/flushing behavior
+- **Expected**: 0.75 t/s → significantly higher (possibly approaching baseline 20.5 t/s if graphs eliminate the queue serialization issue)
+
+### If Graphs Alone Don't Fix Everything
+
+The shared queue issue remains. Potential fixes:
+1. **Per-context queues**: Modify `stream()` to create separate queues per backend context instead of sharing `default_queue()`
+2. **Explicit sync placement**: Move `llama_synchronize(ctx_tgt)` to right after `llama_decode(ctx_tgt)` so D2H completes before ctx_dft decode starts
+3. **Separate devices**: If multiple GPU devices available, assign ctx_tgt and ctx_dft to different devices
+4. **Reduce D2H volume**: Avoid transferring full logits for MTP positions (only need embeddings for verification)
+
+---
+
+## Build Instructions
+
+### Step 1: Test graph fix alone (clean build)
+```bash
+cd /home/user/github/llama.cpp
+# Revert diagnostic instrumentation, keep only the graph fix
+git checkout src/llama-context.cpp common/speculative.cpp tools/server/server-context.cpp ggml/src/ggml-sycl/common.hpp
+# Verify only graph fix remains
+git diff ggml/src/ggml-sycl/ggml-sycl.cpp
+# Should show: disable_graph default 1→0 + backend_init_count log
+
+source /opt/intel/oneapi/setvars.sh
+cmake --build build --target llama-server -j$(nproc)
+```
+
+### Step 2: Run MTP test, check for graph enablement
+Look for `use_sycl_graph=1` in startup logs. If graphs work, measure throughput improvement.
+
+### Step 3: If gaps remain, rebuild with full diagnostics
+```bash
+# Diagnostic changes are already applied to the files (from this session)
+source /opt/intel/oneapi/setvars.sh
+cmake --build build --target llama-server -j$(nproc)
+```
+
+### Step 4: Run MTP test, collect diagnostic output
+Look for all `[MTP-DIAG]` tagged log lines. Key outputs:
+- `use_sycl_graph=1` confirms graphs enabled
+- Same queue address for both backends confirms shared queue
+- D2H timing reveals if GAP A is in logits or pre-norm transfer
+- First embd read timing reveals if GAP B is an implicit fence
+- Synchronize test confirms/refutes async D2H theory
+
+---
+
+## Files Modified in Session 3
+
+| File | Changes |
+|------|---------|
+| `ggml/src/ggml-sycl/ggml-sycl.cpp` | Graph default fix (line 235) + backend init logging (~5567) |
+| `ggml/src/ggml-sycl/common.hpp` | Queue address logging in stream() (~338) |
+| `src/llama-context.cpp` | D2H timing around logits + pre-norm transfers (1843-1932) |
+| `common/speculative.cpp` | Per-row embd read timing in verification loop (~636) |
+| `tools/server/server-context.cpp` | Explicit synchronize before MTP process (~3124) |
+
+---
+
+## Continuation Prompt for Session 4
+
+```
+Read /home/user/github/llama.cpp/MTP_SYCL_INVESTIGATION_FINDINGS.md for full context.
+
+Session 3 identified two root causes:
+1. SYCL graphs disabled by default (GGML_SYCL_DISABLE_GRAPH=1) — FIXED in code
+2. Shared SYCL default_queue() between ctx_tgt and ctx_dft — causes implicit fence in GAP B
+
+Diagnostic instrumentation is applied across 5 files. Build and run MTP test.
+Analyze the [MTP-DIAG] output to confirm:
+- Graphs are enabled (use_sycl_graph=1)
+- Queue addresses match (shared queue confirmed)
+- Which D2H transfer causes GAP A
+- Which embd read row triggers GAP B fence
+- Whether explicit synchronize moves the wait
+
+If graphs fix most of the problem: measure throughput improvement.
+If shared queue remains an issue: implement per-context queues or explicit sync placement.
+```
+
+---
+
+# Session 4 Findings (2026-05-24) — Test Results: CONCAT Blocks Graphs, GAP B Confirmed
+
+## Test Configuration
+- **MTP_TEST_5.md**: WITH MTP (`--spec-type draft-mtp --spec-draft-n-max 4`)
+- **MTP_TEST_6.md**: WITHOUT MTP (baseline comparison)
+- Model: Qwen3.6-27B-UD-Q4_K_XL-MTP.gguf (MoE architecture → uses CONCAT)
+
+---
+
+## Finding 1: SYCL Graphs STILL Disabled — Root Cause is CONCAT, Not Env Var
+
+### What We Fixed (Session 3)
+```cpp
+// Changed default from 1 → 0
+g_ggml_sycl_disable_graph = get_sycl_env("GGML_SYCL_DISABLE_GRAPH", 0);
+```
+
+### What the Test Shows
+```
+GGML_SYCL_GRAPH: yes                              ← compiled in ✓
+GGML_SYCL_USE_ASYNC_MEM_OP: 1                     ← async mem alloc enabled ✓
+g_ggml_sycl_disable_graph=0                       ← env var default fixed ✓
+use_sycl_graph=0                                  ← BUT graphs NOT used!
+```
+
+### Actual Root Cause: `GGML_OP_CONCAT` in the Computation Graph
+
+```
+check_graph_compatibility: disabling SYCL graphs due to unsupported node type CONCAT
+```
+
+This appears on **every single decode call** — both ctx_tgt and ctx_dft, every cycle.
+
+### Why CONCAT Blocks Graphs
+
+From `ggml-sycl.cpp` line 4789-4793:
+```cpp
+case GGML_OP_CONCAT:
+    // ggml_sycl_op_concat() does a blocking host wait after memcpy operations,
+    // but wait() can't be called on the events returned by a queue recording
+    // to a graph.
+    [[fallthrough]];
+case GGML_OP_MUL_MAT_ID:
+    // ggml_sycl_mul_mat_id() does a blocking host wait on the sycl queue after
+    // submitting a memcpy operation, but wait() can't be called on a queue that
+    // is recording to a graph.
+```
+
+**CONCAT does `queue.wait()` which is incompatible with graph recording.** This is a fundamental SYCL limitation — you cannot record a graph that contains blocking host waits.
+
+### Why Qwen3.6 Has CONCAT
+
+Qwen3.6 is a **MoE (Mixture of Experts)** model. MoE routing requires:
+1. Split input across expert groups
+2. Process each expert independently
+3. **CONCAT** expert outputs back together
+
+The CONCAT operation is inherent to the MoE architecture — it cannot be removed without changing the model.
+
+### Impact Assessment
+
+| Scenario | Graph Support | Reason |
+|----------|--------------|--------|
+| Dense models (Llama, Mistral) | ✅ YES | No CONCAT in graph → graphs work |
+| MoE models (Qwen3.6, Mixtral) | ❌ NO | CONCAT blocks graph recording |
+| MUL_MAT without async mem alloc | ❌ NO | Reorder staging has blocking waits |
+
+**For MoE models, SYCL graphs are fundamentally unusable with the current CONCAT implementation.**
+
+### Potential Fixes for CONCAT Graph Compatibility
+
+1. **Replace blocking wait with event dependency**: Rewrite `ggml_sycl_op_concat()` to use `sycl::stream::depends_on()` or event chaining instead of `queue.wait()`
+2. **Use USM with explicit fences**: Replace `memcpy` + `wait()` with `memcopy` using USM and `sycl::ext::oneapi::submit_group_dependent_regions()`
+3. **Buffer synchronization in graph**: Use `sycl::access::mode` hints instead of explicit waits
+4. **Accept the limitation**: For MoE models, focus on other optimizations (queue separation, D2H reduction)
+
+---
+
+## Finding 2: GAP B Confirmed — First Embedding Read Triggers ~2-3s Implicit Fence
+
+### Verification Loop Timing (MTP_TEST_5.md)
+
+**Cycle 1 (n_tokens=14 prompt):**
+```
+verify embd read seq=0 row=0/13: 2234.027 ms   ← FIRST ROW: 2.2s FENCE!
+verify embd read seq=0 row=1/13: 0.074 ms      ← all subsequent rows: instant
+verify embd read seq=0 row=2/13: 0.000 ms
+...
+verify embd read seq=0 row=13/13: 0.001 ms
+common_speculative_process: 3686.881 ms total
+```
+
+**Cycle 2 (n_tokens=4):**
+```
+verify embd read seq=0 row=0/3: 1686.074 ms    ← FIRST ROW: 1.7s FENCE!
+verify embd read seq=0 row=1/3: 0.006 ms       ← subsequent: instant
+```
+
+### Confirmation
+
+- **Row 0 always triggers the fence** (2234ms, 1686ms) — this is the implicit SYCL sync
+- **Rows 1-N are instant** (<0.1ms each) — data is already in host memory after the fence
+- The fence duration varies (2234ms vs 1686ms) because it depends on how much pending work is on the shared queue at that moment
+
+### What the Fence Waits For
+
+When `llama_get_embeddings_pre_norm_ith(ctx_tgt, row_0)` reads ctx_tgt's host buffer:
+
+1. SYCL runtime detects the buffer is the destination of a pending D2H memcpy
+2. Implicitly calls `queue.wait()` on the **shared default queue**
+3. Waits for ALL pending work:
+   - ctx_tgt's logits D2H (submitted by `llama_decode(ctx_tgt)`)
+   - ctx_tgt's pre-norm embeddings D2H
+   - ctx_dft's entire decode compute + D2H (submitted after ctx_tgt's work)
+4. Only then does the host read proceed
+
+---
+
+## Finding 3: Explicit Synchronize Test — Confirms Theory
+
+### Results
+
+**Cycle 1 (prompt, n_tokens=14):**
+```
+llama_decode(ctx_tgt): 739.159 ms
+explicit llama_synchronize(ctx_tgt) before MTP process: 0.509 ms   ← already done!
+common_speculative_process: 3686.881 ms                           ← still big!
+```
+
+**Cycle 2 (n_tokens=4):**
+```
+llama_decode(ctx_tgt): 296.278 ms
+explicit llama_synchronize(ctx_tgt) before MTP process: 0.011 ms   ← already done!
+common_speculative_process: 0.000 ms                               ← GONE!
+```
+
+### Analysis
+
+The synchronize is placed AFTER `llama_decode(ctx_tgt)` but BEFORE `common_speculative_process()`. In cycle 2, the D2H from ctx_tgt's decode had already completed by the time synchronize was called (0.011ms), so the subsequent MTP process had nothing to wait for.
+
+**But in cycle 1**, synchronize took only 0.5ms yet common_speculative_process still took 3687ms. Why?
+
+Because `common_speculative_process()` internally calls `llama_decode(ctx_dft)` which submits MORE work to the shared queue. The verification loop then reads ctx_tgt's buffer, triggering a fence that waits for:
+- ctx_tgt's pending D2H (already done — synchronize confirmed this)
+- **ctx_dft's decode compute + D2H** (just submitted, still pending!)
+
+**The synchronize is in the right place but it only covers ctx_tgt. The real issue is that ctx_dft's work is submitted AFTER the sync, and the verification loop reads ctx_tgt's buffer which triggers a fence for ALL queue work including ctx_dft's.**
+
+### Key Insight: The Problem is Queue Ordering, Not Just Pending D2H
+
+```
+Timeline on shared queue:
+  [ctx_tgt compute] → [ctx_tgt logits D2H] → [ctx_tgt pre_norm D2H]
+  → llama_synchronize(ctx_tgt) waits here ✓
+  → [ctx_dft compute] → [ctx_dft D2H]
+  → verification loop reads ctx_tgt buffer
+  → implicit fence waits for ctx_dft work too! ← THIS is the problem
+```
+
+The fix needs to ensure ctx_dft's work completes BEFORE the verification loop reads any buffers.
+
+---
+
+## Finding 4: D2H Transfer Times — Logits Are Slow Without Graphs
+
+### D2H Timing from Tests
+
+| Context | Outputs | Vocab | Size | D2H Time | Test |
+|---------|---------|-------|------|----------|------|
+| ctx_tgt (warmup) | 1 | 248320 | ~993 KB | 156 ms | MTP-5 |
+| ctx_tgt (warmup) | 1 | 248320 | ~993 KB | 155 ms | MTP-6 (no MTP) |
+| ctx_dft (first, n=14) | 1 | 248320 | ~993 KB | **2948 ms** | MTP-5 |
+| ctx_tgt (n=14, no outputs) | 0 | — | 0 | 0 ms (logits), 278 ms (pre_norm) | MTP-5 |
+
+### Analysis
+
+- **Single-output logits D2H: ~155ms** — this is the baseline for 993 KB transfer without graphs
+- **ctx_dft first decode D2H: 2948ms** — this is the anomaly. Same size (~993 KB) but 19x slower!
+  - This is likely oneDNN compilation + memory allocation happening during the first ctx_dft decode
+  - The D2H timing captures everything after `process_ubatch()` returns, including any oneDNN initialization
+- **Pre-norm D2H (n=14, no logits): 278ms** — 14 tokens × 5120 dims × 4 bytes = 286 KB in 278ms is very slow
+  - This suggests the D2H timing is capturing more than just the memcpy — likely queue flush / oneDNN staging
+
+### Without MTP Baseline (MTP_TEST_6.md)
+
+```
+[??] graph compute time: 257.464 ms           ← first decode (oneDNN compile)
+decode D2H: total=155.112 ms, logits=155.112 ms
+[ctx_tgt] graph compute time: 6.974 ms        ← reused graph
+decode D2H: total=145.553 ms, logits=145.553 ms
+explicit llama_synchronize(ctx_tgt): 279.549 ms   ← first sync (flushes pending work)
+```
+
+Without MTP, the pattern is clean: compute → D2H (~150ms) → done. No mysterious gaps.
+
+---
+
+## Finding 5: Shared Queue Confirmed
+
+```
+[MTP-DIAG] ggml_backend_sycl_init(device=0) - backend #1 created   ← ctx_tgt (or loader)
+[MTP-DIAG] SYCL default_queue(device=0,stream=0) addr=0x3c967198   ← single address
+[MTP-DIAG] ggml_backend_sycl_init(device=0) - backend #2 created   ← ctx_dft
+```
+
+Both backends use the same queue address. **4 backends total** were created (#1 through #4), all sharing `default_queue(0,0)`.
+
+---
+
+## Revised Theory (Updated from Session 3)
+
+### Problem Chain — Corrected
+
+```
+Qwen3.6 is a MoE model
+    ↓
+MoE requires GGML_OP_CONCAT in computation graph
+    ↓
+CONCAT does queue.wait() → incompatible with SYCL graph recording
+    ↓
+check_graph_compatibility() returns false → graphs disabled for EVERY decode
+    ↓
+Every decode = full kernel submission + oneDNN per-call overhead
+    ↓
+ctx_tgt and ctx_dft share default_queue() singleton
+    ↓
+llama_decode(ctx_tgt) submits compute + async D2H to shared queue
+llama_decode(ctx_dft) submits compute + async D2H to same queue (behind ctx_tgt's work)
+    ↓
+Verification loop reads ctx_tgt host buffer → implicit SYCL fence
+    ↓
+Fence waits for ALL pending work: ctx_tgt D2H + ctx_dft compute + ctx_dft D2H
+    ↓
+~1.7-3.0 second gap (depends on queue depth at fence time)
+```
+
+### Why Graphs Can't Help Here
+
+For MoE models, CONCAT is unavoidable. Even with `GGML_SYCL_DISABLE_GRAPH=0`, `check_graph_compatibility()` will always return false because CONCAT nodes are in every decode's computation graph.
+
+**Graphs would help dense models but not MoE models.**
+
+---
+
+## Priority Actions for Session 5
+
+### Option A: Fix CONCAT for Graph Compatibility (Highest Impact, Hardest)
+
+Rewrite `ggml_sycl_op_concat()` to avoid blocking `queue.wait()`:
+- Current: `memcpy` → `queue.wait()` → continue
+- Target: Use event dependencies or `submit_group_dependent_regions()` to chain operations without host blocking
+- File: `ggml/src/ggml-sycl/ggml-sycl.cpp`, search for `ggml_sycl_op_concat`
+- If successful: MoE models get graph replay → massive speedup
+
+### Option B: Fix Queue Sharing (Medium Impact, Medium Effort)
+
+Separate SYCL queues per backend context:
+- Modify `stream()` in `common.hpp` to create per-context queues instead of sharing `default_queue()`
+- This won't help CONCAT/graphs but will prevent ctx_tgt and ctx_dft from blocking each other
+- Risk: oneDNN engines are tied to specific SYCL contexts/queues — may need per-context engines
+
+### Option C: Move Synchronize Point (Quick Win, Low Impact)
+
+Add `llama_synchronize(ctx_dft)` right after `llama_decode(ctx_dft)` inside `common_speculative_process()`, before the verification loop:
+- This ensures ctx_dft's work completes before the buffer read fence
+- Won't eliminate the fence but may reduce its scope
+- File: `common/speculative.cpp` or `server-context.cpp`
+
+### Option D: Reduce D2H Volume (Medium Impact, Medium Effort)
+
+MTP verification only needs pre-norm embeddings, not full logits:
+- Currently transfers full vocab logits (~993 KB per output) even when not needed
+- If logits can be skipped for MTP draft positions, saves ~150ms per decode
+- File: `src/llama-context.cpp` decode path — check if `needs_raw_logits()` can return false for MTP
+
+### Recommended Order: C → D → B → A
+
+Start with quick wins (C, D) to validate theories, then tackle structural changes (B, A).
+
+---
+
+## Files Modified in Session 4
+
+No new code changes — Session 3 changes were built and tested. Findings documented here.
+
+---
+
+## Continuation Prompt for Session 5
+
+```
+Read /home/user/github/llama.cpp/MTP_SYCL_INVESTIGATION_FINDINGS.md for full context.
+
+Session 4 test results:
+1. SYCL graphs CANNOT work for MoE models — GGML_OP_CONCAT does queue.wait() which is incompatible with graph recording. This is a fundamental limitation, not a config issue.
+2. GAP B confirmed: first llama_get_embeddings_pre_norm_ith(ctx_tgt) triggers ~2s implicit fence on shared queue
+3. Explicit synchronize before MTP process takes 0ms (D2H already done) but common_speculative_process still takes 3s because ctx_dft work is submitted AFTER the sync
+4. D2H for single-output logits: ~155ms without graphs (993 KB)
+5. Shared queue confirmed: all 4 backends use same default_queue() address
+
+Priority actions:
+C. Quick win: Add llama_synchronize(ctx_dft) after llama_decode(ctx_dft) inside common_speculative_process(), before verification loop
+D. Reduce D2H: Skip logits transfer for MTP draft positions (only need pre-norm embeddings)
+B. Structural: Separate SYCL queues per backend context
+A. Hard but highest impact: Rewrite ggml_sycl_op_concat() to avoid blocking wait → enable graphs for MoE
+```
+

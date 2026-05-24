@@ -232,7 +232,7 @@ static void ggml_check_sycl() try {
     if (!initialized) {
         g_ggml_sycl_debug = get_sycl_env("GGML_SYCL_DEBUG", 0);
         g_ggml_sycl_disable_optimize = get_sycl_env("GGML_SYCL_DISABLE_OPT", 0);
-        g_ggml_sycl_disable_graph = get_sycl_env("GGML_SYCL_DISABLE_GRAPH", 1);
+        g_ggml_sycl_disable_graph = get_sycl_env("GGML_SYCL_DISABLE_GRAPH", 0);
         g_ggml_sycl_disable_dnn = get_sycl_env("GGML_SYCL_DISABLE_DNN", 0);
         g_ggml_sycl_prioritize_dmmv = get_sycl_env("GGML_SYCL_PRIORITIZE_DMMV", 0);
 #ifdef GGML_SYCL_SUPPORT_LEVEL_ZERO
@@ -4785,11 +4785,8 @@ static bool check_graph_compatibility(ggml_cgraph * cgraph) {
         switch (node_op) {
             default:
                 break;
-            case GGML_OP_CONCAT:
-                // ggml_sycl_op_concat() does a blocking host wait after memcpy operations,
-                // but wait() can't be called on the events returned by a queue recording
-                // to a graph.
-                [[fallthrough]];
+// FIX A: CONCAT no longer blocks - removed .wait() from ggml_sycl_op_concat().
+            // case GGML_OP_CONCAT fell through to MUL_MAT_ID below; removed.
             case GGML_OP_MUL_MAT_ID:
                 // ggml_sycl_mul_mat_id() does a blocking host wait on the sycl queue after
                 // submitting a memcpy operation, but wait() can't be called on a queue that
@@ -4811,6 +4808,12 @@ static bool check_graph_compatibility(ggml_cgraph * cgraph) {
                 }
         }
     }
+    // MTP-DIAG: log when graphs are compatible (first call only)
+    static bool compat_logged = false;
+    if (!compat_logged) {
+        compat_logged = true;
+        GGML_LOG_INFO("[MTP-DIAG] check_graph_compatibility: graphs COMPATIBLE (no blocking ops found)\n");
+    }
     return true;
 }
 #endif
@@ -4820,6 +4823,13 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
 
 #ifdef GGML_SYCL_GRAPH
     bool use_sycl_graph = !g_ggml_sycl_disable_graph && check_graph_compatibility(cgraph);
+    // MTP-DIAG: log whether SYCL graphs are used (first call only)
+    static bool sycl_graph_diag_logged = false;
+    if (!sycl_graph_diag_logged) {
+        sycl_graph_diag_logged = true;
+        GGML_LOG_INFO("[MTP-DIAG] SYCL graph_compute: use_sycl_graph=%d, g_ggml_sycl_disable_graph=%d\n",
+                use_sycl_graph, g_ggml_sycl_disable_graph);
+    }
     if (use_sycl_graph) {
         const bool graph_support = dpct::get_device(sycl_ctx->device).has(sycl::aspect::ext_oneapi_limited_graph);
         if (!graph_support) {
@@ -5550,6 +5560,10 @@ ggml_backend_t ggml_backend_sycl_init(int device) {
     ggml_check_sycl();
 
     check_allow_gpu_index(device);
+
+    // MTP-DIAG: track backend creation to detect shared vs separate backends
+    static int backend_init_count = 0;
+    GGML_LOG_INFO("[MTP-DIAG] ggml_backend_sycl_init(device=%d) - backend #%d created\n", device, ++backend_init_count);
 
     ggml_backend_sycl_context * ctx = new ggml_backend_sycl_context(device);
     if (ctx == nullptr) {

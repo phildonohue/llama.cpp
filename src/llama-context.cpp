@@ -1089,6 +1089,10 @@ void llama_context::set_abort_callback(bool (*abort_callback)(void * data), void
     }
 }
 
+void llama_context::set_diag_name(const char * name) {
+    this->diag_name = name;
+}
+
 void llama_context::set_embeddings(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
@@ -1261,7 +1265,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
     if (!graph_reuse_disable && res->can_reuse(gparams)) {
-        //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
+        LLAMA_LOG_INFO("[MTP-DIAG] [%s] graph REUSED (total reused so far: %d)\n", diag_name ? diag_name : "??", n_reused + 1);
 
         // with pipeline parallelism, the previous graph_compute_async may still be running
         // on the GPU. we must synchronize before set_inputs to avoid overwriting input tensors
@@ -1272,16 +1276,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         n_reused++;
     } else {
+        LLAMA_LOG_INFO("[MTP-DIAG] [%s] graph REBUILD (ubatch.n_tokens=%d, n_outputs=%u)\n", diag_name ? diag_name : "??", ubatch.n_tokens, n_outputs);
         res->reset();
 
         ggml_backend_sched_reset(sched.get());
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
 
-        //const auto t_start_us = ggml_time_us();
+        const auto t_start_build = ggml_time_us();
 
         gf = model.build_graph(gparams);
 
-        //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+        LLAMA_LOG_INFO("[MTP-DIAG] [%s] graph build time: %.3f ms\n", diag_name ? diag_name : "??", (ggml_time_us() - t_start_build)/1000.0);
 
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
@@ -1289,24 +1294,28 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
+        const auto t_start_alloc = ggml_time_us();
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
         }
+        LLAMA_LOG_INFO("[MTP-DIAG] [%s] graph alloc time: %.3f ms\n", diag_name ? diag_name : "??", (ggml_time_us() - t_start_alloc)/1000.0);
     }
 
     // set the input data for the input tensors
     {
-        //const auto t_start_us = ggml_time_us();
+        const auto t_start_inputs = ggml_time_us();
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         res->set_inputs(&ubatch);
 
-        //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+        LLAMA_LOG_INFO("[MTP-DIAG] [%s] graph set inputs time: %.3f ms, reused=%d\n", diag_name ? diag_name : "??", (ggml_time_us() - t_start_inputs)/1000.0, (int)(n_reused > 0));
     }
 
+    const auto t_start_compute = ggml_time_us();
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    LLAMA_LOG_INFO("[MTP-DIAG] [%s] graph compute time: %.3f ms\n", diag_name ? diag_name : "??", (ggml_time_us() - t_start_compute)/1000.0);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -1830,6 +1839,10 @@ int llama_context::decode(const llama_batch & batch_inp) {
             t_embd = res->get_embd_pooled();
         }
 
+        // MTP-DIAG: time D2H transfers (GAP A diagnosis)
+        const int64_t t_d2h_start = ggml_time_us();
+        int64_t t_logits_d2h = 0, t_embd_d2h = 0, t_pre_norm_d2h = 0;
+
         // extract logits
         if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
@@ -1841,7 +1854,9 @@ int llama_context::decode(const llama_batch & batch_inp) {
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
+                const int64_t t_logits_d2h_start = ggml_time_us();
                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                t_logits_d2h = ggml_time_us() - t_logits_d2h_start;
             }
         }
 
@@ -1920,9 +1935,16 @@ int llama_context::decode(const llama_batch & batch_inp) {
                 float * embd_pre_norm_out = embd_pre_norm.data + offset*n_embd;
 
                 GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_pre_norm.size);
+                const int64_t t_pre_norm_d2h_start = ggml_time_us();
                 ggml_backend_tensor_get_async(backend_h, t_h_pre_norm, embd_pre_norm_out, 0, n_rows*n_embd*sizeof(float));
+                t_pre_norm_d2h = ggml_time_us() - t_pre_norm_d2h_start;
             }
         }
+
+        const int64_t t_d2h_total = ggml_time_us() - t_d2h_start;
+        LLAMA_LOG_INFO("[MTP-DIAG] decode D2H: total=%.3f ms, logits=%.3f ms (%d outputs x %d vocab), pre_norm=%.3f ms\n",
+                (float)t_d2h_total/1000.0, (float)t_logits_d2h/1000.0, n_outputs, (int)n_vocab,
+                (float)t_pre_norm_d2h/1000.0);
 
         // Copy backend sampling output if this ubatch produced any sampling tensors.
         if (has_samplers && (!res->t_sampled.empty() || !res->t_sampled_probs.empty() || !res->t_sampled_logits.empty())) {
@@ -3530,6 +3552,10 @@ void llama_set_abort_callback(llama_context * ctx, bool (*abort_callback)(void *
     ctx->set_abort_callback(abort_callback, abort_callback_data);
 }
 
+void llama_set_diag_name(llama_context * ctx, const char * name) {
+    ctx->set_diag_name(name);
+}
+
 void llama_set_embeddings(llama_context * ctx, bool embeddings) {
     ctx->set_embeddings(embeddings);
 }
@@ -3877,14 +3903,32 @@ size_t llama_state_seq_get_size_ext(llama_context * ctx, llama_seq_id seq_id, ll
 }
 
 size_t llama_state_seq_get_data_ext(llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    const int64_t t_sync_start = ggml_time_us();
     ctx->synchronize();
+    const int64_t t_sync_total = ggml_time_us() - t_sync_start;
+    LLAMA_LOG_INFO("[MTP-DIAG] llama_state_seq_get_data_ext: synchronize=%.3f ms, size=%zu bytes (%.3f MiB), on_device=%d\n",
+            (float) t_sync_total / 1000.0, size, (float) size / 1024 / 1024, (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) ? 1 : 0);
 
-    return ctx->state_seq_get_data(seq_id, dst, size, flags);
+    const int64_t t_data_start = ggml_time_us();
+    const size_t result = ctx->state_seq_get_data(seq_id, dst, size, flags);
+    const int64_t t_data_total = ggml_time_us() - t_data_start;
+    LLAMA_LOG_INFO("[MTP-DIAG] llama_state_seq_get_data_ext: get_data=%.3f ms\n", (float) t_data_total / 1000.0);
+
+    return result;
 }
 size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    const int64_t t_sync_start = ggml_time_us();
     ctx->synchronize();
+    const int64_t t_sync_total = ggml_time_us() - t_sync_start;
+    LLAMA_LOG_INFO("[MTP-DIAG] llama_state_seq_set_data_ext: synchronize=%.3f ms, size=%zu bytes (%.3f MiB), on_device=%d\n",
+            (float) t_sync_total / 1000.0, size, (float) size / 1024 / 1024, (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) ? 1 : 0);
 
-    return ctx->state_seq_set_data(seq_id, src, size, flags);
+    const int64_t t_data_start = ggml_time_us();
+    const size_t result = ctx->state_seq_set_data(seq_id, src, size, flags);
+    const int64_t t_data_total = ggml_time_us() - t_data_start;
+    LLAMA_LOG_INFO("[MTP-DIAG] llama_state_seq_set_data_ext: set_data=%.3f ms\n", (float) t_data_total / 1000.0);
+
+    return result;
 }
 
 size_t llama_state_seq_save_file(llama_context * ctx, const char * filepath, llama_seq_id seq_id, const llama_token * tokens, size_t n_token_count) {

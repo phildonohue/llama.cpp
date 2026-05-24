@@ -137,6 +137,8 @@ struct common_sampler {
 
         const int n_vocab = llama_vocab_n_tokens(vocab);
 
+        const int64_t t_logits_start = ggml_time_us();
+
         if (sampled_probs) {
             const uint32_t sampled_probs_count = llama_get_sampled_probs_count_ith(ctx, idx);
             cur.resize(sampled_probs_count);
@@ -157,6 +159,11 @@ struct common_sampler {
                 cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
             }
         }
+
+        const int64_t t_logits_total = ggml_time_us() - t_logits_start;
+        const char * path = sampled_probs ? "sampled_probs" : (sampled_logits ? "sampled_logits" : "FULL_VOCAB");
+        LOG_DBG("[MTP-DIAG] set_logits[idx=%d]: %.3f ms, path=%s, n_vocab=%d\n",
+                idx, (float) t_logits_total / 1000.0, path, n_vocab);
 
         cur_p = { cur.data(), cur.size(), -1, false };
     }
@@ -535,7 +542,9 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
 }
 
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
+    const int64_t t_sync_start = ggml_time_us();
     llama_synchronize(ctx);
+    const int64_t t_sync_total = ggml_time_us() - t_sync_start;
 
     // start measuring sampling time after the llama_context synchronization in order to not measure any ongoing async operations
     const auto tm = gsmpl->tm();
@@ -547,7 +556,12 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
+    const int64_t t_logits_start = ggml_time_us();
     gsmpl->set_logits(ctx, idx);
+    const int64_t t_logits_total = ggml_time_us() - t_logits_start;
+
+    LOG_DBG("[MTP-DIAG] common_sampler_sample[idx=%d]: synchronize=%.3f ms, set_logits=%.3f ms\n",
+            idx, (float) t_sync_total / 1000.0, (float) t_logits_total / 1000.0);
 
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.

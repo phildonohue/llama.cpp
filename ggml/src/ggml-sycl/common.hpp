@@ -324,17 +324,30 @@ struct ggml_backend_sycl_context {
     std::string name;
     optimize_feature opt_feature;
 
+    // FIX B: Per-context SYCL queue to avoid serialization between ctx_tgt and ctx_dft.
+    // Previously all backends shared dpct::get_device().default_queue() singleton,
+    // causing implicit fences when one context's host buffer read waited for the
+    // other context's pending GPU work on the same queue.
+    std::shared_ptr<sycl::queue> my_queue;
+
     queue_ptr qptrs[GGML_SYCL_MAX_DEVICES][GGML_SYCL_MAX_STREAMS] = { { nullptr } };
 
     explicit ggml_backend_sycl_context(int device) :
         device(device),
         name(GGML_SYCL_NAME + std::to_string(device)) {
         opt_feature = ggml_sycl_info().devices[device].opt_feature;
+        // Create a dedicated queue for this backend context.
+        // Uses the same SYCL context as the default queue (for memory interoperability)
+        // but a separate queue so operations from different contexts don't serialize.
+        my_queue = std::make_shared<sycl::queue>(
+            dpct::get_device(device).default_queue().get_context(),
+            dpct::get_device(device),
+            sycl::property::queue::in_order{});
     }
 
     queue_ptr stream(int device, int stream) {
         if (qptrs[device][stream] == nullptr) {
-            qptrs[device][stream] = &(dpct::get_device(device).default_queue());
+            qptrs[device][stream] = my_queue.get();
         }
         return qptrs[device][stream];
     }

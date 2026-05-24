@@ -979,6 +979,9 @@ extern "C" {
     // Set abort callback
     LLAMA_API void llama_set_abort_callback(struct llama_context * ctx, ggml_abort_callback abort_callback, void * abort_callback_data);
 
+    // Set diagnostic name for MTP debugging (ctx_tgt, ctx_dft, etc.)
+    LLAMA_API void llama_set_diag_name(struct llama_context * ctx, const char * name);
+
     // Wait until all computations are finished
     // This is automatically done when using one of the functions below to obtain the computation results
     // and is not necessary to call it explicitly in most cases

@@ -109,6 +109,8 @@ struct llama_context {
 
     void set_abort_callback(bool (*abort_callback)(void * data), void * abort_callback_data);
 
+    void set_diag_name(const char * name);
+
     void set_embeddings (bool value);
     void set_embeddings_pre_norm(bool value, bool masked);
     void set_causal_attn(bool value);
@@ -374,4 +376,7 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+
+    // diagnostic name for MTP debugging (ctx_tgt, ctx_dft, etc.)
+    const char * diag_name = nullptr;
 };
