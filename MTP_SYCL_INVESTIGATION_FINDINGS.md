@@ -848,3 +848,181 @@ B. Structural: Separate SYCL queues per backend context
 A. Hard but highest impact: Rewrite ggml_sycl_op_concat() to avoid blocking wait → enable graphs for MoE
 ```
 
+---
+
+# Session 5 Findings (2026-05-24) — Graphs Enabled, Fence Fixed, Two New Bottlenecks Found
+
+## Test Configuration
+- **MTP_TEST_7.md**: WITH MTP (all 4 fixes applied)
+- **MTP_TEST_8.md**: WITHOUT MTP (baseline, same fixes)
+
+---
+
+## What Worked ✓
+
+### FIX A: CONCAT Blocking Wait Removed → Graphs Now Enabled!
+```
+check_graph_compatibility: graphs COMPATIBLE (no blocking ops found)   ← was "disabling...CONCAT"
+SYCL graph_compute: use_sycl_graph=1, g_ggml_sycl_disable_graph=0      ← was use_sycl_graph=0
+```
+**MoE models now use SYCL graphs!** Graph reuse confirmed for both ctx_tgt and ctx_dft.
+
+### FIX C: Explicit synchronize(ctx_dft) → Implicit Fence Eliminated!
+```
+verify embd read seq=0 row=0/13: 3.330 ms    ← was 2234 ms (670x faster!)
+verify embd read seq=0 row=1/13: 0.001 ms    ← was 0.074 ms
+```
+The first embedding read no longer triggers a multi-second implicit fence. FIX C moved the wait to a controlled `llama_synchronize(ctx_dft)` call.
+
+### FIX B: Per-Context Queues → No Cross-Context Blocking
+ctx_tgt and ctx_dft now have separate SYCL queues. D2H from one context doesn't block the other's queue.
+
+---
+
+## Two New Bottlenecks Found
+
+### Bottleneck 1: ctx_dft Graph REBUILD Every Cycle (~1400ms)
+
+**The Problem:** ctx_dft's main MTP decode (n_outputs=0) is **never reused** — it rebuilds the graph every single cycle:
+
+```
+Cycle 3: [ctx_dft] graph REBUILD (n_tokens=3, n_outputs=0) → compute: 1394.975 ms
+Cycle 4: [ctx_dft] graph REBUILD (n_tokens=3, n_outputs=0) → compute: 1395.818 ms
+Cycle 5: [ctx_dft] graph REBUILD (n_tokens=3, n_outputs=0) → compute: 1401.117 ms
+Cycle 6: [ctx_dft] graph REBUILD (n_tokens=3, n_outputs=0) → compute: 1394.002 ms
+```
+
+Compare with ctx_tgt in steady state (SAME shape, graph REUSED):
+```
+[ctx_tgt] graph REUSED → compute: 22.616 ms
+[ctx_tgt] graph REUSED → compute: 22.762 ms
+```
+
+**Why?** The graph rebuild itself is fast (~6ms for build+alloc). The ~1400ms is **oneDNN kernel compilation on first execution**. Even though the graph structure is "rebuilt," oneDNN recompiles its internal kernels because the graph object is new each cycle.
+
+**Root cause:** The scheduler's graph cache doesn't match the ctx_dft n_outputs=0 shape across cycles. Something in the MTP process path forces a graph rebuild every time — likely the graph inputs/outputs change (different tensor pointers from the embedding injection path).
+
+### Bottleneck 2: ctx_tgt Logits D2H is 7x Slower with Graphs (~1022ms for 3 outputs)
+
+**With MTP (graphs enabled):**
+```
+decode D2H: total=1022.072 ms, logits=1022.045 ms (3 outputs x 248320 vocab)
+```
+
+**Without MTP (graphs enabled, baseline):**
+```
+decode D2H: total=45.860 ms, logits=45.859 ms (1 output x 248320 vocab)
+```
+
+Scaling the baseline: 3 outputs × 46ms = ~138ms expected. **Actual: 1022ms — 7.4x slower!**
+
+This is a **graph-enabled D2H regression**. With graphs disabled (Session 4), single-output D2H was ~155ms. With graphs enabled, it's ~46ms for baseline but ~340ms/output for MTP.
+
+**Hypothesis:** SYCL graph replay may use a different D2H path than direct queue submission. The graph recording might batch D2H operations differently, causing periodic flush delays.
+
+---
+
+## Steady-State Cycle Breakdown (MTP_TEST_7.md, cycles 3-6)
+
+| Step | Time | Notes |
+|------|------|-------|
+| ctx_tgt graph compute (REUSED) | ~22ms | ✓ Fast with graphs |
+| ctx_tgt D2H (3 outputs logits) | **~1022ms** | ← Bottleneck 2: 7x slower than expected |
+| ctx_dft graph REBUILD + compute | **~1400ms** | ← Bottleneck 1: never reused |
+| synchronize(ctx_dft) | ~1690ms | Waits for ctx_dft's 1400ms compute + D2H |
+| verify embd reads | ~3ms | ✓ Fixed! (was 2234ms) |
+| ctx_dft small decodes (reused) | ~2ms | ✓ Fast with graphs |
+| **Total per cycle** | **~4100ms** | ≈ 0.24 t/s |
+
+### Comparison: Without MTP (MTP_TEST_8.md, steady state)
+
+| Step | Time |
+|------|------|
+| ctx_tgt graph compute (REUSED) | ~20ms |
+| ctx_tgt D2H (1 output logits) | ~46ms |
+| **Total per decode** | **~66ms** | ≈ 15 t/s |
+
+---
+
+## Performance Summary Across All Sessions
+
+| Session | Config | Graphs | Fence | Cycle Time | Est. t/s |
+|---------|--------|--------|-------|------------|----------|
+| Test 3 (baseline) | MTP | ❌ disabled | 2234ms implicit | ~4100ms | 0.75 |
+| Test 4 (baseline) | no MTP | ❌ disabled | — | ~400ms | 20.5 |
+| **Test 7 (now)** | **MTP** | **✅ enabled** | **3ms explicit** | **~4100ms** | **~0.24** |
+| **Test 8 (now)** | **no MTP** | **✅ enabled** | — | **~66ms** | **~15** |
+
+**Graphs enabled improved non-MTP from 400ms → 66ms decode time.** But MTP is still ~4100ms due to the two new bottlenecks.
+
+---
+
+## Priority Actions for Session 6
+
+### FIX 1: Why ctx_dft Graph Never Reused (Highest Impact — saves ~1400ms/cycle)
+
+Investigate why ctx_dft's `n_outputs=0` graph is rebuilt every cycle:
+```bash
+# Look at the graph cache logic in ggml-sycl
+grep -n "graph.*cache\|reused\|set_inputs\|graph_hash" ggml/src/ggml-sycl/ggml-sycl.cpp | head -20
+```
+Key question: Does the MTP process path create new tensor objects each cycle, causing the graph cache to miss? If tensors have different pointers (even with same shape), the graph won't match.
+
+Potential fixes:
+- Pin tensor allocations so pointers don't change across cycles
+- Add graph cache key based on shape only (not tensor pointers)
+- Reuse the ctx_dft graph object across MTP process calls
+
+### FIX 2: Why D2H is 7x Slower with Graphs (~1022ms vs expected ~138ms)
+
+Investigate SYCL graph D2H path:
+```bash
+# Look at how graphs handle tensor_get_async
+grep -n "get_tensor_async\|tensor_get.*graph\|D2H.*graph" ggml/src/ggml-sycl/ggml-sycl.cpp | head -20
+```
+The graph replay path may submit D2H differently than direct queue submission. With graphs, the D2H might be recorded as part of the graph and replayed with different timing characteristics.
+
+Potential fixes:
+- Submit D2H outside the graph (after graph replay completes)
+- Use USM (Unified Shared Memory) for output buffers to avoid explicit D2H
+- Reduce logits transfer volume for MTP (only need embeddings, not full vocab)
+
+### FIX 3: Skip Logits Transfer for MTP ctx_tgt (Quick Win — saves ~1022ms/cycle)
+
+MTP verification only needs pre-norm embeddings from ctx_tgt, NOT full-vocab logits. Currently ctx_tgt transfers 3 outputs × 248320 vocab × 4 bytes = ~2.9MB of logits every cycle.
+
+If we can set `logits.data = nullptr` for the MTP decode path, we skip this transfer entirely:
+- File: `src/llama-context.cpp` — check if `needs_raw_logits()` can return false for MTP
+- Or: Add a flag to skip logits in the decode path when only embeddings are needed
+
+### Recommended Order: FIX 3 (quick) → FIX 1 (investigate) → FIX 2 (investigate)
+
+---
+
+## Files Modified in Session 5
+
+No new code changes — Session 4 changes were built and tested. Findings documented here.
+
+---
+
+## Continuation Prompt for Session 6
+
+```
+Read /home/user/github/llama.cpp/MTP_SYCL_INVESTIGATION_FINDINGS.md for full context.
+
+Session 5 results (all 4 fixes from Session 4 applied):
+1. ✓ SYCL graphs ENABLED for MoE (CONCAT .wait() removed) — use_sycl_graph=1
+2. ✓ Implicit fence ELIMINATED — verify embd read: 3ms (was 2234ms)
+3. ✓ Per-context queues working — no cross-context blocking
+4. ✗ ctx_dft graph REBUILD every cycle (~1400ms) — never reused, oneDNN recompiles
+5. ✗ ctx_tgt D2H 7x slower with graphs (~1022ms for 3 outputs vs ~138ms expected)
+
+Steady-state MTP cycle: ~4100ms (≈0.24 t/s). Non-MTP baseline: ~66ms (≈15 t/s).
+
+Priority actions:
+FIX 3 (quick): Skip logits transfer for MTP ctx_tgt — MTP only needs pre-norm embeddings, not full vocab logits. Saves ~1022ms/cycle.
+FIX 1: Investigate why ctx_dft graph is never reused (new tensor pointers each cycle?). Saves ~1400ms/cycle.
+FIX 2: Investigate why D2H is 7x slower with SYCL graphs vs direct queue submission.
+```
+
+
