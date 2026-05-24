@@ -5218,7 +5218,18 @@ static bool ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, const g
                 ggml_type src0_type = op->src[0]->type;
                 return src0_type == GGML_TYPE_F32;
             }
-        case GGML_OP_CONCAT:
+        case GGML_OP_CONCAT: {
+            ggml_type dst_type = op->type;
+            if (dst_type == GGML_TYPE_F32 || dst_type == GGML_TYPE_F16 || dst_type == GGML_TYPE_I32) {
+                return true;
+            }
+#ifdef GGML_SYCL_HAS_BF16
+            if (dst_type == GGML_TYPE_BF16) {
+                return true;
+            }
+#endif
+            return false;
+        }
         case GGML_OP_DUP:
         case GGML_OP_ARGMAX:
         case GGML_OP_NONE:
