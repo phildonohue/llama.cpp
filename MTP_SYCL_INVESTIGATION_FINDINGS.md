@@ -1217,33 +1217,115 @@ ctx_dft's n_outputs=0 graph rebuilds every cycle (~4ms compute). This is minor (
 
 ---
 
-## Continuation Prompt for Session 7
+## Session 7 (2026-05-25) — Backend Sampling for MTP: Deep Dive
+
+### Key Finding: Test 13 Did NOT Actually Use Backend Sampling on ctx_tgt
+
+The D2H improvement from 1022ms → 229ms in Test 13 was **NOT** from backend sampling.
+It came from per-context SYCL queues (commit `561b4f3da`), which was applied between Test 7 and Test 13.
+
+**Evidence:**
+1. Only ONE `set_sampler` call in Test 13 logs (for ctx_dft, not ctx_tgt)
+2. MTP verification uses `path=FULL_VOCAB` in set_logits (not `sampled_logits`)
+3. `task.params.sampling.backend_sampling` defaults to `false` (requires `--backend-sampling` flag)
+4. Our change in `server-context.cpp` checks `task.params.sampling.backend_sampling` which is `false`
+5. `backend_sampling &= common_speculative_has_mtp(slot.spec)` — AND with `false` stays `false`
+
+### Why Backend Sampling Cannot Be Enabled for ctx_tgt (Current Code)
+
+**Blocker: `seq_output_count` check in `llama_decode` (line 1675)**
+
+```cpp
+if (has_samplers && batch_inp.logits) {
+    for (int32_t i = 0; i < batch_inp.n_tokens; ++i) {
+        if (batch_inp.logits[i] == 0) continue;
+        // ...
+        seq_output_count[seq_id]++;
+        if (seq_output_count[seq_id] > 1) {
+            LLAMA_LOG_ERROR("backend sampling requires at most one output token per sequence\n");
+            return -1;
+        }
+    }
+}
+```
+
+MTP's `update_batch()` adds 3 tokens (1 sampled + 2 draft) with `logits=true` and the **same `seq_id`**.
+This means `seq_output_count[seq_id] = 3 > 1` → **immediate return -1 error**.
+
+Even with `--backend-sampling` flag, MTP decode would fail.
+
+### Code Paths Verified
+
+| Check | Result |
+|-------|--------|
+| `needs_raw_logits()` | Returns `false` if ALL output seq_ids have backend samplers → skips D2H |
+| `ubatch.seq_id` | Directly copied from `batch.seq_id` — seq_ids preserved |
+| `ubatch.output[i]` | Set from `batch.logits[idxs[i]]` — logits flags preserved |
+| `sampling.samplers[seq_id]` | Populated by `llama_set_sampler()` → `set_sampler(ctx_tgt, id, nullptr)` when backend_sampling is false |
+| `llama_sampler_chain_backend_init()` | Tests each sampler op against device support (TOP_K needs `ggml_top_k` + `ggml_get_rows` with I32) |
+| `llama_sampler_backend_support()` | Builds test graph with sampler ops → checks `ggml_backend_dev_supports_op()` for each |
+
+### What Would Be Needed to Enable Backend Sampling for MTP
+
+**Option 1: Relax the `seq_output_count` check**
+- Allow multiple outputs per seq_id when backend sampling is active
+- The backend sampler produces one token per output position
+- `llama_get_sampled_token_ith()` reads tokens from `sampling.sampled[]` array
+- This array is populated from `res->t_sampled` which has one entry per output
+- **This should work** — the backend sampler already handles multiple outputs
+
+**Option 2: Use different seq_ids for MTP outputs**
+- Each MTP position gets a unique seq_id
+- Backend sampler is set for each seq_id
+- More complex, changes MTP batch structure
+
+**Option 3: Don't use backend sampling for MTP verification**
+- Current behavior — backend sampling only on ctx_dft
+- Accept the D2H cost for ctx_tgt
+
+### Performance Summary
+
+| Metric | Test 7 (pre-fix) | Test 13 (post-fix) | Improvement |
+|--------|-------------------|---------------------|-------------|
+| ctx_tgt D2H (3 outputs) | 1022ms | 229ms | **4.5x** |
+| ctx_tgt compute | 22.7ms | 21.4ms | stable |
+| ctx_tgt total decode | 1045ms | 250ms | **4.2x** |
+| MTP throughput | 0.24 t/s | 7.1 t/s | **30x** |
+| Non-MTP throughput | 15.0 t/s | 22.0 t/s | **1.5x** |
+
+**The 30x MTP improvement came from per-context SYCL queues, not backend sampling.**
+
+### Remaining Bottleneck
+
+- ctx_tgt decode: ~250ms (20ms compute + 230ms D2H for 3 outputs × 248320 vocab)
+- D2H is ~229ms for 3 × 248320 × 4 bytes = 2.9 MB transfer
+- With backend sampling (if check is relaxed), D2H drops to ~0ms
+- Target: ~38ms/cycle → ~52 t/s (2.4x faster than baseline)
+
+---
+
+## Continuation Prompt for Session 8
 
 ```
 Read /home/user/github/llama.cpp/MTP_SYCL_INVESTIGATION_FINDINGS.md for full context.
 
-Session 6 results (backend sampling for MTP):
-- MTP throughput: 0.75 → 7.1 t/s (9.5x improvement)
-- ctx_tgt D2H: 1022ms → 229ms for 3 outputs
-- Steady-state cycle: 270ms (250ms ctx_tgt decode + 11ms draft + 7ms process)
-- Non-MTP baseline: 66ms per token (22.0 t/s)
+Session 7 findings:
+- Test 13's D2H improvement (1022ms → 229ms) was from per-context SYCL queues, not backend sampling
+- Backend sampling was NOT active on ctx_tgt (no --backend-sampling flag)
+- Even with --backend-sampling, MTP decode would fail due to seq_output_count check (line 1675)
+- The check requires "at most one output token per sequence" but MTP has 3 outputs with same seq_id
 
-Changes applied (uncommitted):
-1. common_speculative_has_mtp() helper
-2. I32 GET_ROWS support in SYCL  
-3. Backend sampling enabled for MTP in server-context.cpp
-
-Remaining bottleneck: ctx_tgt decode at 250ms (20ms compute + 230ms D2H for 3 outputs × 248320 vocab).
-
-Key question: Can we skip logits D2H entirely for MTP when backend sampling is active?
-- With backend sampling, tokens are produced on GPU — no host-side full-vocab sampling needed
-- If needs_raw_logits() returns false for MTP positions, D2H drops to ~0ms
-- Target: ~38ms/cycle → ~52 t/s (2.4x faster than baseline)
+Key question: Can the seq_output_count check be relaxed for MTP?
+- The backend sampler already handles multiple outputs (produces one token per output position)
+- sampling.sampled[] array is populated from res->t_sampled which has one entry per output
+- llama_get_sampled_token_ith() reads from this array correctly
+- The check may be overly conservative
 
 Investigation:
-1. Check if needs_raw_logits() already respects backend_sampling for MTP
-2. If not, modify the decode path to skip logits transfer when backend sampling handles MTP
-3. Verify ctx_tgt still transfers pre-norm embeddings (needed for MTP verification)
+1. Verify that backend sampler correctly handles N outputs per seq_id
+2. Check if relaxing the seq_output_count check breaks anything
+3. Test MTP with --backend-sampling and relaxed check
+4. Measure if D2H is fully eliminated for ctx_tgt
 ```
 
 ---
@@ -1274,6 +1356,12 @@ Investigation:
 | `ggml/src/ggml-sycl/ggml-sycl.cpp` | Added `GGML_TYPE_I32` to GET_ROWS op support check |
 | `tools/server/server-context.cpp` | Backend sampling enabled for MTP: `backend_sampling &= common_speculative_has_mtp(slot.spec)` |
 
+### Session 7 (2026-05-25) — Working tree changes NOT yet applied
+
+| File | Change |
+|------|--------|
+| (none) | Investigation only — identified blocker in `llama_decode` seq_output_count check |
+
 ### Performance Progression
 
 | Session | MTP t/s | Non-MTP t/s | Key Change |
@@ -1281,9 +1369,15 @@ Investigation:
 | 2 (baseline) | 0.75 | 20.5 | — |
 | 4 (diagnostics) | 0.75 | 20.5 | — |
 | 5 (graphs+queues+sync) | 0.24 | 15.0 | Graphs enabled, per-context queues, explicit sync |
-| **6 (backend sampling)** | **7.1** | **22.0** | **Backend sampling for MTP** |
+| **6 (Test 13)** | **7.1** | **22.0** | **Per-context queues (not backend sampling)** |
 
-**Total MTP improvement: 0.75 → 7.1 t/s (9.5x)**
+**Total MTP improvement: 0.75 → 7.1 t/s (9.5x) — primarily from per-context SYCL queues**
 **Total non-MTP: 20.5 → 22.0 t/s (stable, slight improvement from graphs)**
+
+### Next Steps
+
+1. **Relax `seq_output_count` check** in `llama_decode` to allow multiple outputs per seq_id with backend sampling
+2. **Test MTP with `--backend-sampling`** to verify D2H is eliminated for ctx_tgt
+3. **Target**: ~38ms/cycle → ~52 t/s (2.4x faster than 22.0 t/s baseline)
 
 
