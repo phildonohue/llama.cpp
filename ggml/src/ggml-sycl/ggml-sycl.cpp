@@ -1993,6 +1993,166 @@ static void argsort_f32_i32_sycl(const float *x, int *dst, const int ncols,
     }
 }
 
+// -------------------------------------------------------------------------------------------------------------------
+// Radix sort based argsort — works for arbitrarily large vocab sizes
+// Uses global memory for histograms/offsets instead of shared memory.
+// -------------------------------------------------------------------------------------------------------------------
+
+static void argsort_radix_f32_i32_sycl(const float * x, int32_t * dst, const int ncols,
+                                       const int nrows, ggml_sort_order order,
+                                       queue_ptr stream, int device) {
+    GGML_UNUSED(device);
+
+    // LSD radix sort on 32-bit integer representation of floats.
+    // 4 passes, one per byte.
+    // For descending: invert sign bit so larger floats → larger uint32.
+    // For ascending: invert all bits so smaller floats → larger uint32.
+    // Sort uint32 in ascending order in all cases.
+
+    const int radix = 256;
+
+    const size_t total_elems = static_cast<size_t>(ncols) * nrows;
+    const size_t buf_size = total_elems * sizeof(uint32_t);
+    const size_t hist_size = static_cast<size_t>(nrows) * radix * sizeof(uint32_t);
+
+    uint32_t * d_keys = nullptr;
+    int32_t * d_vals = nullptr;
+    uint32_t * d_keys_out = nullptr;
+    int32_t * d_vals_out = nullptr;
+    uint32_t * d_hist = nullptr;
+    uint32_t * d_offset = nullptr;
+
+    try {
+        d_keys = static_cast<uint32_t *>(sycl::malloc_device(buf_size, stream->get_device(), stream->get_context()));
+        d_vals = static_cast<int32_t *>(sycl::malloc_device(buf_size, stream->get_device(), stream->get_context()));
+        d_keys_out = static_cast<uint32_t *>(sycl::malloc_device(buf_size, stream->get_device(), stream->get_context()));
+        d_vals_out = static_cast<int32_t *>(sycl::malloc_device(buf_size, stream->get_device(), stream->get_context()));
+        d_hist = static_cast<uint32_t *>(sycl::malloc_device(hist_size, stream->get_device(), stream->get_context()));
+        d_offset = static_cast<uint32_t *>(sycl::malloc_device(hist_size, stream->get_device(), stream->get_context()));
+    } catch (...) {
+        GGML_ABORT("argsort_radix: sycl::malloc_device failed");
+    }
+
+    // Step 1: Bit-cast floats to uint32_t and store original indices
+    stream->submit([&](sycl::handler & cgh) {
+        cgh.parallel_for(sycl::range<2>(nrows, ncols),
+            [=](sycl::item<2> item) {
+                const int row = item.get_id(0);
+                const int col = item.get_id(1);
+
+                uint32_t bits;
+                memcpy(&bits, &x[row * ncols + col], sizeof(uint32_t));
+
+                // IEEE 754 float-to-uint32 monotonic mapping:
+                // XOR sign bit makes the bit pattern monotonically ordered.
+                // For descending: additionally invert so largest floats → smallest uint32.
+                // Radix sort then sorts uint32 ascending in both cases.
+                if (order == GGML_SORT_ORDER_DESC) {
+                    bits ^= 0x80000000u;
+                    bits = ~bits;
+                } else {
+                    bits ^= 0x80000000u;
+                }
+
+                d_keys[row * ncols + col] = bits;
+                d_vals[row * ncols + col] = static_cast<int32_t>(col);
+            });
+    });
+
+    // Step 2: Radix sort — 4 passes (one per byte), LSD
+    uint32_t * keys_in = d_keys;
+    int32_t * vals_in = d_vals;
+    uint32_t * keys_out = d_keys_out;
+    int32_t * vals_out = d_vals_out;
+
+    for (int pass = 0; pass < 4; pass++) {
+        const int shift = pass * 8;
+
+        // --- Clear histogram ---
+        stream->submit([&](sycl::handler & cgh) {
+            cgh.parallel_for(sycl::range<1>(static_cast<size_t>(nrows) * radix),
+                [=](sycl::item<1> item) {
+                    d_hist[item.get_id(0)] = 0;
+                });
+        });
+
+        // --- Histogram pass: count elements per digit per row ---
+        stream->submit([&](sycl::handler & cgh) {
+            cgh.parallel_for(sycl::range<2>(nrows, ncols),
+                [=](sycl::item<2> item) {
+                    const int row = item.get_id(0);
+                    const int col = item.get_id(1);
+
+                    uint32_t digit = (keys_in[row * ncols + col] >> shift) & 0xFFu;
+                    sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+                                     sycl::memory_scope::device,
+                                     sycl::access::address_space::global_space>
+                        atom(d_hist[row * radix + digit]);
+                    atom.fetch_add(1);
+                });
+        });
+
+        // --- Exclusive scan of histogram per row ---
+        stream->submit([&](sycl::handler & cgh) {
+            cgh.parallel_for(sycl::range<2>(nrows, radix),
+                [=](sycl::item<2> item) {
+                    const int row = item.get_id(0);
+                    const int digit = item.get_id(1);
+
+                    uint32_t sum = 0;
+                    for (int d = 0; d < digit; d++) {
+                        sum += d_hist[row * radix + d];
+                    }
+                    d_offset[row * radix + digit] = sum;
+                });
+        });
+
+        // --- Scatter pass: place elements in sorted position ---
+        stream->submit([&](sycl::handler & cgh) {
+            cgh.parallel_for(sycl::range<2>(nrows, ncols),
+                [=](sycl::item<2> item) {
+                    const int row = item.get_id(0);
+                    const int col = item.get_id(1);
+
+                    uint32_t digit = (keys_in[row * ncols + col] >> shift) & 0xFFu;
+                    uint32_t pos = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+                                                    sycl::memory_scope::device,
+                                                    sycl::access::address_space::global_space>(
+                        d_offset[row * radix + digit]).fetch_add(1);
+
+                    keys_out[row * ncols + pos] = keys_in[row * ncols + col];
+                    vals_out[row * ncols + pos] = vals_in[row * ncols + col];
+                });
+        });
+
+        // Swap pointers for next pass
+        std::swap(keys_in, keys_out);
+        std::swap(vals_in, vals_out);
+    }
+
+    // Step 3: Copy final indices to output
+    stream->submit([&](sycl::handler & cgh) {
+        cgh.parallel_for(sycl::range<2>(nrows, ncols),
+            [=](sycl::item<2> item) {
+                const int row = item.get_id(0);
+                const int col = item.get_id(1);
+                dst[row * ncols + col] = vals_in[row * ncols + col];
+            });
+    });
+
+    // Cleanup
+    try {
+        sycl::free(d_keys, stream->get_context());
+        sycl::free(d_vals, stream->get_context());
+        sycl::free(d_keys_out, stream->get_context());
+        sycl::free(d_vals_out, stream->get_context());
+        sycl::free(d_hist, stream->get_context());
+        sycl::free(d_offset, stream->get_context());
+    } catch (...) {
+        // ignore cleanup errors
+    }
+}
+
 static void top_k_f32_sycl(
     const float * src,
     int32_t * dst_indices,
@@ -2021,8 +2181,8 @@ static void top_k_f32_sycl(
                 const float * src_row = src + row * ncols;
                 int32_t * dst_idx_row = dst_indices + row * k;
 
-                float local_vals[32];
-                int local_idx[32];
+                float local_vals[128];
+                int local_idx[128];
 
                 for (int i = 0; i < k; i++) {
                     local_vals[i] = -FLT_MAX;
@@ -2054,8 +2214,8 @@ static void top_k_f32_sycl(
                 item_ct1.barrier(sycl::access::fence_space::local_space);
 
                 if (tid == 0) {
-                    float final_vals[32];
-                    int final_idx[32];
+                    float final_vals[128];
+                    int final_idx[128];
 
                     for (int i = 0; i < k; i++) {
                         final_vals[i] = -FLT_MAX;
@@ -2513,8 +2673,17 @@ inline void ggml_sycl_op_argsort(ggml_backend_sycl_context & ctx, ggml_tensor * 
 
     enum ggml_sort_order order = (enum ggml_sort_order) dst->op_params[0];
 
-    argsort_f32_i32_sycl(src0_dd, (int *)dst_dd, ncols, nrows, order,
-                         main_stream, ctx.device);
+    // Use bitonic sort for small tensors (fits in shared memory),
+    // radix sort for large tensors (e.g. full vocab argsort for sampling).
+    const int ncols_pad = next_power_of_2(ncols);
+    const size_t shared_mem_needed = static_cast<size_t>(ncols_pad) * sizeof(int);
+    if (shared_mem_needed <= ggml_sycl_info().devices[ctx.device].smpbo) {
+        argsort_f32_i32_sycl(src0_dd, (int *)dst_dd, ncols, nrows, order,
+                             main_stream, ctx.device);
+    } else {
+        argsort_radix_f32_i32_sycl(src0_dd, dst_dd, ncols, nrows, order,
+                                   main_stream, ctx.device);
+    }
 }
 
 static void ggml_sycl_op_top_k(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
@@ -2535,7 +2704,7 @@ static void ggml_sycl_op_top_k(ggml_backend_sycl_context & ctx, ggml_tensor * ds
     const int64_t ncols = src0->ne[0];
     const int64_t nrows = ggml_nrows(src0);
 
-    GGML_ASSERT(k > 0 && k <= 32);
+    GGML_ASSERT(k > 0 && k <= 128);
     GGML_ASSERT(k <= ncols);
 
     top_k_f32_sycl(src0_dd, dst_dd, ncols, nrows, k, main_stream);
@@ -5113,6 +5282,7 @@ static bool ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_F16:
                     case GGML_TYPE_BF16:
                     case GGML_TYPE_F32:
+                    case GGML_TYPE_I32:
                     case GGML_TYPE_Q4_0:
                     case GGML_TYPE_Q4_1:
                     case GGML_TYPE_Q5_0:
@@ -5221,6 +5391,9 @@ static bool ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, const g
                 if(src0_type == GGML_TYPE_Q4_1 && src1_type == GGML_TYPE_Q4_1) {
                     return true;
                 }
+                if(src0_type == GGML_TYPE_F32 && src1_type == GGML_TYPE_I32) {
+                    return true;
+                }
                 return false;
             }
         case GGML_OP_REPEAT_BACK:
@@ -5311,8 +5484,8 @@ static bool ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_MEAN:
             return ggml_is_contiguous(op->src[0]);
         case GGML_OP_ARGSORT:
-            return op->src[0]->ne[0] * sizeof(int) <=
-                   ggml_sycl_info().devices[device].smpbo;
+            // Radix sort fallback for large tensors, bitonic sort for small ones.
+            return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_I32;
         case GGML_OP_TOP_K: {
             const ggml_tensor * src0 = op->src[0];
             const int k = op->ne[0];
@@ -5320,7 +5493,7 @@ static bool ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, const g
                 op->type == GGML_TYPE_I32 &&
                 src0->type == GGML_TYPE_F32 &&
                 ggml_is_contiguous(src0) &&
-                k > 0 && k <= 32;
+                k > 0 && k <= 128;
         }
         case GGML_OP_POOL_2D:
             return true;

@@ -1614,6 +1614,17 @@ static void copy_tensor_async_candidates(
 }
 
 static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_seq_id, llama_sampler *> & samplers) {
+    // Count outputs per sequence to detect MTP case (multiple outputs per seq)
+    std::map<llama_seq_id, uint32_t> seq_output_count;
+    for (uint32_t i = 0; i < ubatch.n_tokens; i++) {
+        if (!ubatch.output[i]) {
+            continue;
+        }
+        for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
+            seq_output_count[ubatch.seq_id[i][j]]++;
+        }
+    }
+
     for (uint32_t i = 0; i < ubatch.n_tokens; i++) {
         if (!ubatch.output[i]) {
             continue;
@@ -1625,9 +1636,15 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
             if (samplers.find(seq_id) == samplers.end()) {
                 return true;
             }
+            // If a sequence has multiple outputs (MTP case), the backend sampler
+            // only produces one sampled output per sequence. Raw logits are needed
+            // for the additional output positions.
+            if (seq_output_count[seq_id] > 1) {
+                return true;
+            }
         }
     }
-    return false; // all sequences use backend sampling
+    return false; // all sequences use backend sampling with single output each
 }
 
 int llama_context::decode(const llama_batch & batch_inp) {
@@ -1657,29 +1674,12 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
     const uint32_t n_seq_max = cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max;
 
-    // TODO: avoid this workaround in the future
-    if (has_samplers && batch_inp.logits) {
-        std::vector<int32_t> seq_output_count(n_seq_max, 0);
-
-        for (int32_t i = 0; i < batch_inp.n_tokens; ++i) {
-            if (batch_inp.logits[i] == 0) {
-                continue;
-            }
-
-            const int ns = batch_inp.n_seq_id ? batch_inp.n_seq_id[i] : 1;
-
-            for (int32_t s = 0; s < ns; ++s) {
-                const llama_seq_id seq_id = batch_inp.seq_id ? batch_inp.seq_id[i][s] : 0;
-
-                seq_output_count[seq_id]++;
-                if (seq_output_count[seq_id] > 1) {
-                    LLAMA_LOG_ERROR("%s: backend sampling requires at most one output token per sequence (seq_id %d had %d)\n",
-                            __func__, seq_id, seq_output_count[seq_id]);
-                    return -1;
-                }
-            }
-        }
-    }
+    // NOTE: The backend sampler produces one sampled output per seq_id.
+    // For MTP speculative decoding, multiple draft tokens share the same seq_id,
+    // so only the last output position gets backend sampler data. Other positions
+    // will have logits_count[row] == 0 and fall back to FULL_VOCAB (CPU sampling).
+    // The sampling counts are cleared before each decode to prevent stale data
+    // from previous decodes being incorrectly read.
 
     if (!balloc->init(batch_inp, vocab, memory.get(), n_embd, n_seq_max, output_all)) {
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
@@ -1771,6 +1771,15 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
     int64_t n_outputs_prev = 0;
     int64_t n_tokens_prev  = 0;
+
+    // Clear sampling counts before each decode to avoid stale data from
+    // previous decodes being read when backend sampler output rows don't
+    // align with all output positions (e.g. MTP with multiple outputs per seq).
+    if (has_samplers) {
+        std::fill(sampling.logits_count.begin(),     sampling.logits_count.end(),     0);
+        std::fill(sampling.probs_count.begin(),      sampling.probs_count.end(),      0);
+        std::fill(sampling.candidates_count.begin(), sampling.candidates_count.end(), 0);
+    }
 
     do {
         const auto & ubatch = mctx->get_ubatch();

@@ -1397,8 +1397,15 @@ private:
 
             backend_sampling &= task.params.sampling.backend_sampling;
 
-            // TODO: speculative decoding requires multiple samples per batch - not supported yet
-            backend_sampling &= !(slot.can_speculate());
+            // MTP speculative decoding uses backend sampling on ctx_tgt just fine:
+            // the backend sampler produces one token per output position during decode,
+            // and common_sampler_sample_and_accept_n reads them via llama_get_sampled_token_ith.
+            // This avoids the expensive full-vocab logits D2H during MTP verification.
+            // For non-MTP speculative (draft model, ngram, etc.), backend sampling is
+            // still disabled as before.
+            if (slot.can_speculate()) {
+                backend_sampling &= common_speculative_has_mtp(slot.spec);
+            }
 
             // TODO: getting pre sampling logits is not yet supported with backend sampling
             backend_sampling &= !need_pre_sample_logits;

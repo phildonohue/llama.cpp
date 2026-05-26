@@ -73,3 +73,6 @@ struct common_speculative_deleter {
 };
 
 typedef std::unique_ptr<common_speculative, common_speculative_deleter> common_speculative_ptr;
+
+// true if any implementation is MTP (Multi-token prediction)
+bool common_speculative_has_mtp(const common_speculative * spec);
